@@ -1,6 +1,6 @@
 # How to Integrate a New Diffusion Model for FlowGRPO Training
 
-Last updated: 12/18/2026.
+Last updated: 12/22/2026.
 
 This guide walks you through everything required to integrate a new diffusion
 model into VeRL-Omni so it can be trained end-to-end with the **FlowGRPO**
@@ -30,8 +30,8 @@ code is the canonical reference.
 A new model needs **three files in one new package** plus **two registry
 hooks**. A run that also trains the text encoder adds
 `ar_training_adapter.py`; see
-[Composite AR training adapter](#composite-ar-training-adapter).  The same adapters work with both the default diffusers + FSDP2
-backend and the optional [VeOmni backend](#53-use-the-veomni-backend-optional) — backend selection is purely a configuration concern.
+[Composite AR training adapter](#composite-ar-training-adapter). The default Diffusers + FSDP2
+backend and the optional [VeOmni backend](#53-use-the-veomni-backend) share the same adapter contract.
 
 ```
 verl_omni/pipelines/<model>_flow_grpo/
@@ -47,7 +47,7 @@ algorithm is read from `actor_rollout_ref.model.algorithm`, which is the
 source-of-truth in the current trainer wiring. Register the package by importing it
 from
 [`verl_omni/pipelines/__init__.py`](../../verl_omni/pipelines/__init__.py),
-add an example launch script, and add a smoke test.
+add an example launch script; add a smoke test when a reviewer asks for one.
 
 ---
 
@@ -61,7 +61,7 @@ algorithm** (FlowGRPO) but use **different runtimes**:
 | **Rollout** (sampling trajectories) | vllm-omni | `VllmOmniPipelineBase` subclass — runs the SDE loop and returns latents, log-probs, and prompt embeddings. |
 | **Training** (per-step forward + loss) | FSDP + diffusers | `DiffusionModelBase` subclass — re-runs one denoising step per micro-batch slot to compute fresh log-probs for the policy gradient. |
 
-The trainer runtime can also be VeOmni's FSDP2-based DiT trainer; see [§ 5.3](#53-use-the-veomni-backend-optional). The training-adapter contract (`prepare_model_inputs` / `forward_and_sample_previous_step`) is identical on both backends.
+The [VeOmni diffusion engine](#53-use-the-veomni-backend) also calls `prepare_model_inputs` and `forward_and_sample_previous_step`.
 
 ```text
   ┌─────────────────────────┐                ┌──────────────────────────┐
@@ -439,6 +439,21 @@ so the skip cannot desync the ranks. Ignored parameters must stay frozen
 (FSDP2 does not synchronize their gradients), and a non-empty list requires
 `strategy=fsdp2`; the engine raises otherwise.
 
+### 3.7 (Optional) shared-engine update hooks
+
+`DiffusionModelBase` exposes optional hooks for algorithms that extend the
+shared diffusion engine without adding an engine class. Their defaults are
+no-ops:
+
+- `configure_optimizers(engine)` runs after the engine builds its primary
+  optimizer and scheduler. Use it to narrow the optimizer to a specific
+  adapter or to initialize auxiliary policy states.
+- `forward_backward_batch(engine, data, loss_function, forward_only=False)`
+  overrides the engine's default forward/backward loop for multi-stage
+  updates. Return `None` to keep the engine default.
+- `after_optimizer_step(engine, data)` runs after the primary
+  `optimizer_step` succeeds, for example to refresh an EMA adapter.
+
 ---
 
 ## Composite AR training adapter
@@ -499,9 +514,12 @@ Its contract, in brief:
   `rollout.m × rollout.n` is the diffusion group size per raw prompt sample. 
   Validation repeats with `rollout.val_kwargs.m` and `rollout.val_kwargs.n`.
 - AR sampling lives under `actor_rollout_ref.rollout.ar.*`.
-- The reward config must define a function named `ar` with `weight: 0` — AR
-  reward is derived from the per-image `reward/ar` extras and the loop asserts
-  the zero weight (`verl_omni/agent_loop/composite_agent_loop.py`).
+- AR reward comes from the diffusion reward extras
+  (`verl_omni/agent_loop/composite_agent_loop.py`). Two configs are supported:
+  define a function named `ar` with `weight: 0` so AR uses the per-image
+  `reward/ar` extras (`validate_config` rejects any
+  other weight when the DiT is also trained), or omit that term and train AR
+  on the mean of `reward/combined`.
 - AR `position_ids` dispatch to the registered pipeline's
   `build_ar_position_ids` hook (`verl_omni/pipelines/model_base.py`).
 - The manager is `CompositeAgentLoopManager`
@@ -515,8 +533,8 @@ Its contract, in brief:
 unpacks that tuple and runs a policy-gradient update on each batch:
 `rollout.m` AR traces per prompt and `rollout.n` images per trace. Launch it
 with `python -m verl_omni.trainer.main_diffusion`,
-`algorithm.trainer_type=policy_gradient`, and `trainer.train_ar=true`. [`_get_trainer_cls`](../../verl_omni/trainer/main_diffusion.py)
-selects the class through `use_composite_policy_gradient`. This trainer rejects a reference model
+`algorithm.trainer_type=composite_policy_gradient`, and `actor_rollout_ref.model.train_ar=true`. [`_get_trainer_cls`](../../verl_omni/trainer/main_diffusion.py)
+selects `CompositePolicyGradientRayTrainer` from that trainer type. This trainer rejects a reference model
 or a teacher. The end-to-end smoke is
 [`tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh`](../../tests/special_e2e/run_dual_grpo_qwen_image_async_reward.sh).
 Composite support in the V1 trainer (`main_diffusion_v1`) is future work.
@@ -524,7 +542,10 @@ Composite support in the V1 trainer (`main_diffusion_v1`) is future work.
 Models that are not composite stay on the default `diffusion_single_turn_agent`
 loop. Model-specific prompt construction overrides `prepare_diffusion_prompt`
 on the registered rollout class (see [Architecture prompt preparer](#architecture-prompt-preparer)).
-Do not register a per-model agent loop. Omni loop selection is in
+`composite_single_turn_agent` uses that same hook for the AR prompt when the
+rollout class defines it, and keeps non-text parts from the original prompt on
+the rewritten diffusion prompt. Do not register a per-model agent loop. Omni
+loop selection is in
 [`integrating_an_omni_model.md`](integrating_an_omni_model.md).
 
 ---
@@ -742,12 +763,13 @@ collapse.
 (53-use-the-veomni-backend-optional)=
 ### 5.3 Use the VeOmni Backend
 
-Backend selection is **orthogonal** to model integration: the adapters you wrote in Steps 3–4 work unchanged regardless of whether the actor runs on the default diffusers + FSDP2 engine or on [VeOmni](https://github.com/ByteDance-Seed/VeOmni). Switching is a configuration concern handled by a few Hydra overrides at launch time.
+Select [VeOmni](https://github.com/ByteDance-Seed/VeOmni) in the launcher. Check whether the native transformer expects the same inputs and exposes the same LoRA targets as its Diffusers counterpart.
+Keep any differences in the model's pipeline package. For example, MiniMax H3 packs audio and video rows for [native replay](../../verl_omni/pipelines/minimax_h3_flow_grpo/veomni.py) and splits fused LoRA projections during [weight synchronization](../../verl_omni/pipelines/minimax_h3_flow_grpo/weight_sync.py).
 
 #### What VeOmni reuses from your model adapter
 
-- `DiffusionModelBase` subclass (Step 3) — used verbatim. The VeOmni engine calls the same `prepare_model_inputs` / `forward_and_sample_previous_step` contract.
-- `VllmOmniPipelineBase` subclass (Step 4) — used verbatim. Rollout always runs in vllm-omni, independent of the actor backend.
+- `DiffusionModelBase` subclass (Step 3) — select the replay path from the transformer passed to the adapter. Run the forward through the outer wrapper.
+- `VllmOmniPipelineBase` subclass (Step 4) — rollout runs in vLLM-Omni with either actor backend.
 - `FlowMatchSDEDiscreteScheduler` (Step 3.1) — used verbatim.
 
 #### What VeOmni requires that diffusers does not
@@ -765,7 +787,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.actor.strategy=veomni \
     actor_rollout_ref.actor.veomni_config.strategy=veomni \
     actor_rollout_ref.ref.veomni_config.strategy=veomni \
-    ...  # everything else identical to your diffusers/FSDP2 recipe
+    ...  # model and training overrides
 ```
 
 See [`examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh`](../../examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh) for a complete VeOmni recipe that mirrors [`run_qwen_image_ocr.sh`](../../examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr.sh) line-for-line — the diff is only the engine-selection fields. Install instructions for VeOmni alongside vLLM are in [`docs/start/engine_backends.md`](../start/engine_backends.md#installing-veomni-alongside-vllm).
@@ -777,9 +799,11 @@ See [`examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh`](../../
 
 ---
 
-## Step 6 — Add a Smoke Test
+## Step 6 — Smoke Test (on Request)
 
-Add an end-to-end smoke test under `tests/special_e2e/` modelled on
+A GPU smoke test is not part of every integration: every registered script spends accelerator
+time on each smoke run. Add one when a reviewer asks for it,
+as an end-to-end smoke test under `tests/special_e2e/` modelled on
 [`tests/special_e2e/run_flowgrpo_qwen_image.sh`](../../tests/special_e2e/run_flowgrpo_qwen_image.sh).
 The script must exercise the full pipeline against a `tiny-random/<ModelName>`
 checkpoint:
@@ -849,8 +873,8 @@ Before opening the PR, confirm every box:
 - [ ] Example launch script in `examples/flowgrpo_trainer/` plus a
       matching data preprocessor under
       `examples/flowgrpo_trainer/data_process/`.
-- [ ] Smoke test `tests/special_e2e/run_<algo>_<model>.sh` exists and
-      is wired into
+- [ ] If a reviewer asked for a smoke test, `tests/special_e2e/run_<algo>_<model>.sh`
+      exists and is wired into
       [`tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh`](../../tests/gpu_smoke/run_gpu_smoke_diffusion_e2e.sh).
 - [ ] Docs updated (this guide if the contract changed; the relevant
       `docs/algo/...` page if you introduce algorithm-level concepts).

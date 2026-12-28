@@ -124,7 +124,10 @@ def _check_skip_conflicts(config: DictConfig) -> None:
             raise ValueError("omni_skip.ref_log_prob is inert: this configuration runs no reference policy.")
 
     trainer_type = OmegaConf.select(config, "algorithm.trainer_type", default="policy_gradient")
-    if trainer_type != "policy_gradient" and enabled & {"old_log_prob", "advantage"}:
+    if trainer_type not in {"policy_gradient", "composite_policy_gradient"} and enabled & {
+        "old_log_prob",
+        "advantage",
+    }:
         raise ValueError(
             f"omni_skip.old_log_prob / omni_skip.advantage are inert with algorithm.trainer_type={trainer_type}: "
             "direct-preference trainers never recompute old log probs or advantages."
@@ -140,6 +143,11 @@ def _check_skip_conflicts(config: DictConfig) -> None:
             raise ValueError(
                 "omni_skip.old_log_prob conflicts with algorithm.rollout_correction.bypass_mode: both "
                 "substitute old log probs, so the values actually used would be ambiguous. Disable one."
+            )
+        if bool(OmegaConf.select(config, "trainer.reuse_proximal_anchor", default=False)):
+            raise ValueError(
+                "omni_skip.old_log_prob conflicts with trainer.reuse_proximal_anchor: the rows anchored by the "
+                "training forward never reach the stage. Disable one."
             )
         from verl_omni.trainer.diffusion.diffusion_trainer_utils import skip_old_log_prob
 

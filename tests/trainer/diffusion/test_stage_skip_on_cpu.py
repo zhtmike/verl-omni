@@ -239,6 +239,14 @@ def test_old_log_prob_conflicts_with_rollout_correction_bypass(tmp_path, reset_s
         init_skip_manager(config)
 
 
+def test_old_log_prob_conflicts_with_proximal_anchor_reuse(tmp_path, reset_skip_manager):
+    config = make_config(tmp_path)
+    config.trainer.reuse_proximal_anchor = True
+    enable_stage(config, "old_log_prob", steps=[1])
+    with pytest.raises(ValueError, match="reuse_proximal_anchor"):
+        init_skip_manager(config)
+
+
 def test_old_log_prob_inert_for_direct_preference(tmp_path, reset_skip_manager):
     config = make_config(tmp_path, trainer_type="direct_preference")
     enable_stage(config, "old_log_prob", steps=[1])
@@ -507,16 +515,12 @@ def test_inert_rollout_skip_rejected_without_stage_config(tmp_path, reset_skip_m
         init_skip_manager(config)
 
 
-@pytest.mark.parametrize(
-    ("trainer_type", "train_ar"),
-    [("policy_gradient", False), ("direct_preference", True)],
-)
-def test_v0_rollout_replays_at_trainer_generation(tmp_path, reset_skip_manager, trainer_type, train_ar):
+@pytest.mark.parametrize("trainer_type", ["policy_gradient", "direct_preference"])
+def test_v0_rollout_replays_at_trainer_generation(tmp_path, reset_skip_manager, trainer_type):
     """A cache hit bypasses the V0 trainer's agent loop."""
     skip = {"rollout": {"enable": True, "dump_dir": str(tmp_path / DUMP_DIR), "steps": [3], "action": "cache"}}
     config = make_config(tmp_path, trainer_type=trainer_type, skip=skip)
     config.trainer.use_v1 = False
-    config.trainer.train_ar = train_ar
     init_skip_manager(config)
     SkipManager.set_step(3)
     rollout = SkipManager.skip_instances["rollout"]
@@ -560,7 +564,7 @@ def test_v0_validation_generates_without_reading_or_overwriting_rollout_cache(tm
 def test_composite_rollout_replay_restamps_each_stream(tmp_path, reset_skip_manager):
     config = make_config(tmp_path, skip={"rollout": {"enable": True, "steps": [1], "dump_dir": str(tmp_path)}})
     config.trainer.use_v1 = False
-    config.trainer.train_ar = True
+    config.algorithm.trainer_type = "composite_policy_gradient"
     config.actor_rollout_ref.rollout = {"m": 1, "n": 2}
     init_skip_manager(config)
     SkipManager.set_step(1)

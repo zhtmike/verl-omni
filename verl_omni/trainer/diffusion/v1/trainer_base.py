@@ -29,7 +29,7 @@ import numpy as np
 import ray
 import torch
 import transfer_queue as tq
-from omegaconf import OmegaConf, open_dict
+from omegaconf import DictConfig, OmegaConf, open_dict
 from packaging.version import InvalidVersion, Version
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
@@ -78,13 +78,9 @@ from verl_omni.trainer.diffusion.diffusion_metric_utils import (
 from verl_omni.trainer.diffusion.diffusion_trainer_utils import (
     extract_reward,
     old_policy_decay,
+    reuse_proximal_anchor,
     skip_old_log_prob,
     track_nonfinite_grad_streak,
-    validate_distillation_config,
-)
-from verl_omni.trainer.diffusion.perf_profiler_trigger import (
-    PerfProfilerTriggerController,
-    build_perf_profiler_controller,
 )
 from verl_omni.trainer.diffusion.ray_diffusion_trainer import (
     BaseRayDiffusionTrainer,
@@ -109,11 +105,18 @@ from verl_omni.trainer.diffusion.v1.tq_utils import (
     diffusion_tq_batch_to_dataproto,
     sort_diffusion_tq_meta_keys,
 )
+from verl_omni.trainer.perf_profiler_trigger import (
+    PerfProfilerTriggerController,
+    ProfileWindowMixin,
+    build_perf_profiler_controller,
+)
 from verl_omni.trainer.training_watchdog import build_training_watchdog, report_training_watchdog
 from verl_omni.utils.config import resolve_lora_config
+from verl_omni.utils.determinism import determinism_generator
 from verl_omni.utils.net_utils import worker_group_port_ranges
 from verl_omni.utils.skip import annotate_stage, init_skip_manager, log_skip_summary
 from verl_omni.utils.tracking import batch_items, validate_audio_batch
+from verl_omni.workers.config import DiffusionTDMConfig
 from verl_omni.workers.config.diffusion.model import (
     DIFFUSION_TQ_DRIVER_FIELDS,
     DIFFUSION_TQ_DRIVER_REQUIRED,
@@ -124,6 +127,7 @@ from verl_omni.workers.config.reward import (
     reward_is_enabled,
     reward_pool_is_separate,
     reward_role_required,
+    reward_scoring_configured,
     streaming_reward_enabled,
 )
 from verl_omni.workers.engine_workers import ActorRolloutRefWorker, resolve_teacher_infer_micro_batch_size
@@ -184,7 +188,7 @@ def _copy_media_to_cpu(value):
     return value
 
 
-class PolicyGradientDiffusionTrainerV1(ABC):
+class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
     """Base class for v1 policy-gradient diffusion trainers.
 
     Mirrors the upstream ``PPOTrainer`` v1 lifecycle (replay buffer, TransferQueue
@@ -195,8 +199,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     _perf_profiler_controller: PerfProfilerTriggerController | None = None
 
-    def __init__(self, config):
+    def __init__(self, config: DictConfig) -> None:
         self.config = config
+        self._is_distillation = config.algorithm.get("trainer_type", "policy_gradient") == "distillation"
+        if self._is_distillation:
+            self._configure_tdm_trainer(config)
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.parameter_sync_step = config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         loss_mode = config.actor_rollout_ref.actor.diffusion_loss.loss_mode
@@ -236,17 +243,15 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             if not fields.required:
                 raise ValueError("worker_side_trajectory requires actor_rollout_ref.model.trajectory_fields.required")
         self.distillation_config = omega_conf_to_dataclass(config.distillation) if self.use_teacher_policy else None
-        validate_distillation_config(config)
         self._perf_profiler_controller = build_perf_profiler_controller(
             config,
             trainer_mode=self.trainer_mode,
-            use_reference_policy=self.use_reference_policy,
-            use_teacher_policy=self.use_teacher_policy,
-            distillation_nnodes=self.distillation_config.nnodes if self.distillation_config is not None else 0,
+            role_profilers=self._profile_role_configs(),
         )
         self.skip_old_log_prob = skip_old_log_prob(config)
         if self.skip_old_log_prob:
             logger.info("The actor loss reads no log-probs; skipping the old_log_prob stage.")
+        self.reuse_proximal_anchor = reuse_proximal_anchor(config)
         self._teacher_one_step_off = self.use_teacher_policy and self.distillation_config.scheduler == "one_step_off"
         self._pending_teacher_batch = None
         self.replay_buffer = self._build_replay_buffer()
@@ -271,6 +276,72 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                 "enable_ratio_out_of_bounds": default_ratio_rules,
             },
         )
+
+    def _configure_tdm_trainer(self, config) -> None:
+        self.tdm_config = omega_conf_to_dataclass(config.tdm, DiffusionTDMConfig)
+        with open_dict(config):
+            config.actor_rollout_ref.actor.optim.lr = float(self.tdm_config.student_lr)
+            config.actor_rollout_ref.actor.optim.clip_grad = float(self.tdm_config.max_grad_norm)
+        self._configure_reward_workers(config)
+        self._validate_tdm_batch_geometry(config)
+
+    @staticmethod
+    def _configure_reward_workers(config) -> None:
+        if not reward_scoring_configured(config):
+            with open_dict(config):
+                config.reward.num_workers = 0
+
+    @staticmethod
+    def _validate_tdm_batch_geometry(config) -> None:
+        mini_batch = int(config.actor_rollout_ref.actor.ppo_mini_batch_size)
+        mini_batch *= max(int(config.actor_rollout_ref.rollout.n), 1)
+        world_size = int(config.trainer.n_gpus_per_node) * int(config.trainer.nnodes)
+        ulysses = int(config.actor_rollout_ref.actor.fsdp_config.get("ulysses_sequence_parallel_size", 1) or 1)
+        if ulysses <= 0 or world_size % ulysses != 0:
+            raise ValueError(f"Cannot derive the data-parallel size from {world_size} GPUs and ulysses={ulysses}.")
+        dp_size = world_size // ulysses
+        if mini_batch % dp_size != 0:
+            raise ValueError(
+                f"data-parallel size ({dp_size}) must divide ppo_mini_batch_size * rollout.n ({mini_batch}); "
+                "adjust NUM_GPUS or the batch size."
+            )
+
+    def _set_tdm_update_metadata(self, data) -> None:
+        tdm = self.tdm_config
+        data.meta_info.update(
+            {
+                "tdm_fake_score_lr": float(tdm.fake_score_lr),
+                "tdm_fake_score_betas": tuple(tdm.fake_score_betas),
+                "tdm_max_grad_norm": float(tdm.max_grad_norm),
+                "tdm_teacher_guidance_scale": float(tdm.teacher_guidance_scale),
+                "tdm_score_weight": float(tdm.score_weight),
+                "tdm_normalization_epsilon": float(tdm.normalization_epsilon),
+                "tdm_objective_variant": tdm.objective_variant,
+                "tdm_seed": int(self.config.actor_rollout_ref.actor.data_loader_seed),
+                "tdm_update_index": int(self.global_steps),
+            }
+        )
+        if tdm.huber_c is not None:
+            data.meta_info["tdm_huber_c"] = float(tdm.huber_c)
+        if tdm.ema_decay is not None:
+            data.meta_info["tdm_ema_decay"] = float(tdm.ema_decay)
+
+    def _train_tdm_batch(
+        self,
+        metrics: dict,
+        timing_raw: dict,
+        batch_meta: KVBatchMeta,
+        data: DataProto,
+    ) -> KVBatchMeta:
+        if "sample_level_rewards" not in data.batch:
+            data.batch["sample_level_rewards"] = torch.zeros(len(data), dtype=torch.float32)
+        if "sample_level_scores" not in data.batch:
+            data.batch["sample_level_scores"] = data.batch["sample_level_rewards"]
+        self._set_tdm_update_metadata(data)
+        with marked_timer("update_actor", timing_raw, color="red"):
+            actor_output = self._update_actor(data)
+            metrics.update(reduce_metrics(actor_output.meta_info["metrics"]))
+        return batch_meta
 
     def _build_replay_buffer(self) -> ReplayBuffer:
         sampler_config = self.config.trainer.v1.sampler
@@ -332,43 +403,20 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         managers = [getattr(self, "llm_server_manager", None)]
         return [manager for manager in managers if manager is not None]
 
-    def _init_profile_state(self) -> None:
-        """Initialize state for worker and rollout profiling targets."""
-        self._profile_window_active = False
-        self._active_profile_targets: list[object] = []
-        self._active_rollout_profile_targets: list[object] = []
-
-    def _has_active_profile_targets(self) -> bool:
-        return bool(self._active_profile_targets or self._active_rollout_profile_targets)
-
-    def _start_profile_target(self, target, **kwargs) -> None:
-        """Track a target before starting so a partial start can be cleaned up."""
-        self._active_profile_targets.append(target)
-        target.start_profile(**kwargs)
-
-    @staticmethod
-    def _stop_profile_targets(targets: list, **kwargs) -> None:
-        """Drain one group in reverse startup order, continuing after stop failures."""
-        first_error = None
-        while targets:
-            target = targets.pop()
-            try:
-                target.stop_profile(**kwargs)
-            except BaseException as exc:
-                first_error = first_error or exc
-        if first_error is not None:
-            raise first_error
-
-    def _start_rollout_profiling(self) -> None:
-        """Start and track the rollout replicas selected by the trainer mode."""
-        for manager in self._rollout_server_managers():
-            self._active_rollout_profile_targets.append(manager)
-            manager.start_profile()
-
-    def _stop_rollout_profiling(self) -> None:
-        """Close the rollout phase unless it belongs to a continuous window."""
-        if not self.config.global_profiler.profile_continuous_steps:
-            self._stop_profile_targets(self._active_rollout_profile_targets)
+    def _profile_role_configs(self) -> dict[str, DictConfig | None]:
+        roles = self.config.actor_rollout_ref
+        actor = OmegaConf.select(roles, "actor.profiler")
+        profilers = {"train": actor}
+        if self.use_reference_policy:
+            profilers["ref"] = actor
+        if self.use_teacher_policy:
+            profilers["teacher"] = (
+                OmegaConf.select(roles, "ref.profiler")
+                if self.distillation_config is not None and self.distillation_config.nnodes > 0
+                else actor
+            )
+        profilers["rollout"] = OmegaConf.select(roles, "rollout.profiler")
+        return profilers
 
     def _profile_worker_groups(self, roles: set[str] | None = None) -> list[tuple[object, dict]]:
         """Return distinct training worker groups and their profiler start arguments."""
@@ -394,76 +442,6 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def _profile_worker_roles(self) -> set[str]:
         return {kwargs["role"] for worker_group, kwargs in self._profile_worker_groups() if worker_group is not None}
-
-    def _open_profile_window(self, roles: set[str] | None = None) -> None:
-        """Open one worker profiling window."""
-        if self._profile_window_active:
-            raise RuntimeError("Profiling window is already active")
-
-        try:
-            for worker_group, kwargs in self._profile_worker_groups(roles):
-                self._start_profile_target(worker_group, **kwargs)
-
-            if roles is None or "rollout" in roles:
-                self._start_rollout_profiling()
-
-            self._profile_window_active = roles is None or self._has_active_profile_targets()
-            if self._perf_profiler_controller is not None:
-                self._perf_profiler_controller.on_window_opened(bool(self._active_profile_targets))
-        except BaseException:
-            self._cleanup_active_profiling()
-            raise
-
-    def _close_profile_window(self, *, run_command: bool, close_rollout: bool = False) -> None:
-        """Close all targets opened for the current profiling window."""
-        first_error = None
-
-        # Drain worker targets in reverse startup order.
-        try:
-            self._stop_profile_targets(self._active_profile_targets, run_command=run_command)
-        except BaseException as exc:
-            first_error = exc
-
-        # Phase-scoped rollout is closed by the mode hook. On failure, close
-        # remaining rollout targets even if that hook has not run yet.
-        if close_rollout or self.config.global_profiler.profile_continuous_steps:
-            try:
-                self._stop_profile_targets(self._active_rollout_profile_targets)
-            except BaseException as exc:
-                first_error = first_error or exc
-
-        self._profile_window_active = False
-
-        if first_error is not None:
-            raise first_error
-
-    def _cleanup_active_profiling(self) -> None:
-        """Best-effort cleanup of profiling targets still active when training exits."""
-        try:
-            self._close_profile_window(run_command=False, close_rollout=True)
-        except BaseException:
-            # Cleanup must not replace the training or profiler-start exception.
-            pass
-        finally:
-            if self._perf_profiler_controller is not None:
-                self._perf_profiler_controller.on_cleanup()
-
-    def _on_profiling_step_start(self) -> None:
-        """Open a profiling window if this step starts a configured range."""
-        if not self.curr_step_profile:
-            return
-        controller = self._perf_profiler_controller
-        if controller is not None and controller.open_step_window(
-            self.global_steps,
-            open_window=self._open_profile_window,
-            has_active_targets=self._has_active_profile_targets,
-            worker_roles=self._profile_worker_roles(),
-            has_rollout_managers=bool(self._rollout_server_managers()),
-        ):
-            self.curr_step_profile = self._has_active_profile_targets()
-            return
-        if not self.config.global_profiler.profile_continuous_steps or not self.prev_step_profile:
-            self._open_profile_window()
 
     def _on_profiling_step_end(self) -> None:
         """Advance profiling step state and close a window at its boundary."""
@@ -498,9 +476,10 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             run_command = bool(profiled_steps and (self.global_steps == max(profiled_steps) or is_last_step))
             self._close_profile_window(run_command=run_command)
 
-    def fit(self, agent_loop_manager: AgentLoopManager):
+    def fit(self, agent_loop_manager: AgentLoopManager) -> None:
         """Run the v1 training loop, mirroring upstream ``PPOTrainer.fit``."""
         self.agent_loop_manager = agent_loop_manager
+        self._init_profile_state()
         controller = self._perf_profiler_controller
         if controller is not None:
             controller.reset()
@@ -519,14 +498,15 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             experiment_name=self.config.trainer.experiment_name,
         )
 
-        if self.config.trainer.get("val_before_train", True):
+        val_only = self.config.trainer.get("val_only", False)
+        if val_only or self.config.trainer.get("val_before_train", True):
             self.on_validate_begin()
             val_metrics = self._validate()
             self.on_validate_end()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             self.logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
+            if val_only:
                 self._shutdown_dump_executor()
                 self._shutdown_dataloaders()
                 return
@@ -630,6 +610,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
                     break
 
             self.on_train_end()
+            self._on_profiling_train_end()
             log_skip_summary(self.logger, self.global_steps)
             self._shutdown_dump_executor()
             self._shutdown_dataloaders()
@@ -773,6 +754,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         """Run one diffusion policy-gradient update on an already sampled mini-batch."""
         if data is None:
             data = self._read_training_batch(batch_meta)
+        if getattr(self, "_is_distillation", False):
+            return self._train_tdm_batch(metrics, timing_raw, batch_meta, data)
 
         # [OPTIONAL] colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None and self.use_rm:
@@ -795,11 +778,24 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         if bypass_recomputing_logprobs:
             apply_bypass_mode_to_diffusion_batch(data)
         elif not self.skip_old_log_prob:
-            with marked_timer("old_log_prob", timing_raw, color="blue"):
-                old_log_prob = self._compute_old_log_prob(data)
-                metrics.update(old_log_prob.meta_info.pop("metrics", {}))
-                data = data.union(old_log_prob)
-            assert "old_log_probs" in data.batch, f'"old_log_probs" not in {data.batch.keys()}'
+            reused = self._proximal_anchor_rows(data)
+            if self.reuse_proximal_anchor:
+                metrics["actor/proximal_anchor_reused"] = 0.0 if reused is None else float(reused.mean())
+            if reused is None or not reused.all():
+                with marked_timer("old_log_prob", timing_raw, color="blue"):
+                    old_log_prob = self._compute_old_log_prob(data if reused is None else data.select_idxs(~reused))
+                    metrics.update(old_log_prob.meta_info.pop("metrics", {}))
+                    if reused is not None:
+                        anchor = {}
+                        for key, value in old_log_prob.batch.items():
+                            anchor[key] = value.new_zeros((len(data), *value.shape[1:]))
+                            anchor[key][torch.from_numpy(~reused)] = value
+                        old_log_prob = DataProto.from_dict(tensors=anchor)
+                    data = data.union(old_log_prob)
+                assert "old_log_probs" in data.batch, f'"old_log_probs" not in {data.batch.keys()}'
+            if reused is not None:
+                num_timesteps = data.batch["all_timesteps"].shape[1]
+                data.batch["reuse_proximal_anchor"] = torch.from_numpy(reused)[:, None].repeat(1, num_timesteps)
 
         data = self._apply_rollout_correction(
             data,
@@ -1129,6 +1125,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             drop_last=True,
             collate_fn=get_collate_fn(self.config.data),
             sampler=create_rl_sampler(self.config.data, self.train_dataset),
+            generator=determinism_generator(self.config),
         )
         self.train_dataloader_it = None
         # Per-run monotonic generation-batch number; pairs with the batch-local
@@ -1145,6 +1142,7 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             shuffle=self.config.data.get("validation_shuffle", True),
             drop_last=False,
             collate_fn=get_collate_fn(self.config.data),
+            generator=determinism_generator(self.config),
         )
 
         self.steps_per_epoch = len(self.train_dataset) // self.config.data.train_batch_size
@@ -1368,6 +1366,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
 
     def get_reward_handles(self):
         """Borrow the reward manager's per-sample worker handles, or None when disabled."""
+        if getattr(self, "_is_distillation", False) and not reward_scoring_configured(self.config):
+            return None
         return self.reward_loop_manager.reward_loop_worker_handles
 
     def _fetch_one_gen_batch(self):
@@ -1614,6 +1614,23 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             data.non_tensor_batch["_balance_is_pad"] = is_pad
         return data
 
+    def _proximal_anchor_rows(self, data: DataProto) -> np.ndarray | None:
+        """Return a ``(B,)`` mask of the rows whose own training forward supplies the proximal anchor.
+
+        These are the rows of each rank's first mini-batch, which run before any optimizer step. Dispatch gives
+        every actor DP rank a contiguous chunk, and an unshuffled epoch walks that chunk in order.
+        """
+        if not self.reuse_proximal_anchor or "_balance_is_pad" in data.non_tensor_batch:
+            return None
+        actor = self.config.actor_rollout_ref.actor
+        rollout = self.config.actor_rollout_ref.rollout
+        rows_per_rank = len(data) // self._actor_dp_size
+        reused_per_rank = actor.ppo_mini_batch_size * rollout.n // self._actor_dp_size
+        infer_micro_batch_size = rollout.log_prob_micro_batch_size_per_gpu or actor.ppo_micro_batch_size_per_gpu
+        if (rows_per_rank - reused_per_rank) % infer_micro_batch_size != 0:
+            return None
+        return np.arange(len(data)) % rows_per_rank < reused_per_rank
+
     @annotate_stage("old_log_prob")
     def _compute_old_log_prob(self, data: DataProto) -> DataProto:
         """Recompute old log-probs over diffusion latents with the actor engine."""
@@ -1682,11 +1699,13 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             return data
 
         is_pad = data.non_tensor_batch.get("_balance_is_pad", None)
+        reused = data.batch.get("reuse_proximal_anchor", None) if data.batch is not None else None
+        excluded = is_pad if reused is None else reused[:, 0].numpy()
         rc_data = data
-        if is_pad is not None and data.batch is not None:
+        if excluded is not None and data.batch is not None:
             rc_keys = [key for key in ("old_log_probs", "rollout_log_probs", "all_timesteps") if key in data.batch]
             if rc_keys:
-                rc_data = data.select(batch_keys=rc_keys, non_tensor_batch_keys=[]).select_idxs(~is_pad)
+                rc_data = data.select(batch_keys=rc_keys, non_tensor_batch_keys=[]).select_idxs(~excluded)
 
         metrics.update(
             compute_rollout_corr_metrics_from_batch(
@@ -1743,6 +1762,8 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             return advantage_data
 
         is_real = torch.from_numpy(~is_pad)
+        # KL terms do not consume advantages, so keep row validity through shuffling and micro-batching.
+        data.batch["valid_trajectory"] = is_real.to(advantage_data.batch["advantages"].device)
         for key in ("advantages", "returns"):
             real_values = advantage_data.batch[key]
             values = real_values.new_zeros((len(data), *real_values.shape[1:]))
@@ -1789,11 +1810,16 @@ class PolicyGradientDiffusionTrainerV1(ABC):
             width=self.config.actor_rollout_ref.model.pipeline.width,
             vae_scale_factor=self.config.actor_rollout_ref.model.get("vae_scale_factor", 8),
         )
-        actor_output = self.actor_rollout_wg.update_actor(batch_td)
-        actor_output = tu.get(actor_output, "metrics")
-        actor_output = rename_dict(actor_output, "actor/")
+        anchored_by_update = "reuse_proximal_anchor" in data.batch and "old_log_probs" not in data.batch
+        if anchored_by_update:
+            tu.assign_non_tensor(batch_td, return_model_output=True)
+        output = self.actor_rollout_wg.update_actor(batch_td)
+        actor_output = rename_dict(tu.get(output, "metrics"), "actor/")
         if (actor_mfu := actor_output.pop("actor/mfu", None)) is not None:
             actor_output["perf/mfu/actor"] = actor_mfu
+        if anchored_by_update:
+            data.batch["old_log_probs"] = output["log_probs"].float()
+            actor_output.update(compute_rollout_corr_metrics_from_batch(data, bypass_mode=False))
         return DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
 
     def _validate(self) -> dict:
@@ -2102,6 +2128,11 @@ class PolicyGradientDiffusionTrainerV1(ABC):
         return metric_dict
 
     def _compute_metrics(self, batch_meta: KVBatchMeta, metrics, timing_raw, global_steps, epoch):
+        if getattr(self, "_is_distillation", False):
+            metrics.update({"training/global_step": global_steps, "training/epoch": epoch})
+            for key, value in timing_raw.items():
+                metrics.setdefault(f"timing/{key}", value)
+            return metrics
         sidecar = getattr(self, "_step_sidecar", None)
         data = sidecar.build_metrics_dataproto(batch_meta) if sidecar is not None else None
         if data is None:
