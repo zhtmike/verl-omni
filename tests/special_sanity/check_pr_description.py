@@ -46,9 +46,9 @@ _HIGHER_HEADING = re.compile(r"^ {0,3}#{1,2}(?:\s|$)")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _TASK_ITEM = re.compile(r"^( {0,3})[-*+]\s+\[([ xX])\](?:\s+(.*))?$")
 _SUB_TASK_ITEM = re.compile(r"^[-*+]\s+\[([ xX])\](?:\s+(.*))?$")
+_PLAIN_BULLET = re.compile(r"^( {0,3})(?:[-*+]|\d+[.)])(?:\s+|$)")
+_NESTED_LIST_OR_QUOTE = re.compile(r"^(?:(?:[-*+]|\d+[.)])(?:\s+|$)|>)")
 _MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-_TRAILING_PLACEHOLDER = re.compile(r":\s*(?:\.\.\.|…)\s*$")
-_SUB_BULLET_PREFIX = re.compile(r"^[-*+]\s+")
 _WHITESPACE = re.compile(r"\s+")
 
 
@@ -69,7 +69,6 @@ class ChecklistItem(NamedTuple):
 
     text: str
     anchor: str
-    requires_value: bool
 
 
 class Template(NamedTuple):
@@ -118,7 +117,7 @@ def load_template(path: str | os.PathLike[str]) -> Template:
     section_lines = _collect_section_lines(body)
     checklist_items: dict[str, tuple[ChecklistItem, ...]] = {}
     for title in titles:
-        parsed = _parse_section_task_items(section_lines.get(title.lower(), []))
+        parsed, _ = _parse_section_checklist_items(section_lines.get(title.lower(), []))
         if parsed:
             checklist_items[title] = tuple(_parse_template_item(item.text) for item in parsed)
 
@@ -209,9 +208,9 @@ def check_pr_description(body: str, template: Template, *, is_draft: bool = Fals
     section_lines = _collect_section_lines(body)
     checklist_problems: list[str] = []
     for section, required_items in template.checklist_items.items():
-        parsed_items = _parse_section_task_items(section_lines.get(section.lower(), []))
+        parsed_items, extra_unchecked = _parse_section_checklist_items(section_lines.get(section.lower(), []))
         checklist_problems.extend(
-            _check_section_checklist(section, required_items, parsed_items, template.text, is_draft=is_draft)
+            _check_section_checklist(section, required_items, parsed_items, extra_unchecked, is_draft=is_draft)
         )
 
     if checklist_problems:
@@ -219,8 +218,8 @@ def check_pr_description(body: str, template: Template, *, is_draft: bool = Fals
             "Keep every checklist item from .github/PULL_REQUEST_TEMPLATE.md "
             "(draft PRs may leave boxes unchecked until ready for review)."
             if is_draft
-            else "Keep every checklist item from .github/PULL_REQUEST_TEMPLATE.md, check every box, "
-            "and fill in every '...' placeholder before requesting review."
+            else "Keep every checklist item from .github/PULL_REQUEST_TEMPLATE.md "
+            "and check every box before requesting review."
         )
         raise PRDescriptionError("\n".join([*checklist_problems, guidance]))
 
@@ -248,25 +247,76 @@ def _title(line: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _find_closing_backticks(line: str, start: int, ticks: str) -> int:
+    """Return the start index of the matching inline-code backtick run, or -1 if unclosed."""
+    length = len(ticks)
+    line_len = len(line)
+    pos = line.find(ticks, start)
+    while pos != -1:
+        before_ok = pos == 0 or line[pos - 1] != "`"
+        after_ok = pos + length == line_len or line[pos + length] != "`"
+        if before_ok and after_ok:
+            return pos
+        pos = line.find(ticks, pos + 1)
+    return -1
+
+
+def _strip_line_html_comments(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Strip HTML comments from one non-fenced line while preserving inline code spans."""
+    visible: list[str] = []
+    i = 0
+    line_len = len(line)
+    while i < line_len:
+        if in_comment:
+            end = line.find("-->", i)
+            if end == -1:
+                return "".join(visible), True
+            i = end + 3
+            in_comment = False
+            continue
+        if line[i] == "\\" and i + 1 < line_len:
+            visible.append(line[i : i + 2])
+            i += 2
+            continue
+        if line[i] == "`":
+            j = i
+            while j < line_len and line[j] == "`":
+                j += 1
+            ticks = line[i:j]
+            close = _find_closing_backticks(line, j, ticks)
+            end = close + len(ticks) if close != -1 else j
+            visible.append(line[i:end])
+            i = end
+            continue
+        if line.startswith("<!--", i):
+            in_comment = True
+            i += 4
+            continue
+        visible.append(line[i])
+        i += 1
+    return "".join(visible), in_comment
+
+
 def _iter_lines_with_fence_state(text: str) -> Iterator[tuple[str, bool]]:
-    """Yield ``(line, in_fence)`` while tracking CommonMark fenced code blocks."""
+    """Yield ``(line, in_fence)`` while tracking fenced code blocks and stripping HTML comments."""
     active_fence: tuple[str, int] | None = None
+    in_comment = False
     for line in text.splitlines():
-        if active_fence is None:
-            match = _FENCE.match(line)
-            if match:
-                fence = match.group(1)
-                # Backtick code fences cannot carry backticks in the info string.
-                if fence[0] == "~" or "`" not in line[match.end() :]:
-                    active_fence = (fence[0], len(fence))
-                    yield line, True
-                    continue
-            yield line, False
-        else:
+        if active_fence is not None:
             fence_char, fence_len = active_fence
             yield line, True
             if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
                 active_fence = None
+            continue
+        if not in_comment and (match := _FENCE.match(line)):
+            fence = match.group(1)
+            # Backtick code fences cannot carry backticks in the info string.
+            if fence[0] == "~" or "`" not in line[match.end() :]:
+                active_fence = (fence[0], len(fence))
+                yield line, True
+                continue
+        visible, in_comment = _strip_line_html_comments(line, in_comment)
+        yield visible, False
 
 
 def _normalize_text(text: str) -> str:
@@ -276,10 +326,8 @@ def _normalize_text(text: str) -> str:
 
 
 def _parse_template_item(text: str) -> ChecklistItem:
-    requires_value = bool(_TRAILING_PLACEHOLDER.search(text))
-    base = _TRAILING_PLACEHOLDER.sub("", text) if requires_value else text
-    anchor = _normalize_text(base).rstrip(".:;")
-    return ChecklistItem(text=text, anchor=anchor, requires_value=requires_value)
+    anchor = _normalize_text(text).rstrip(".:;")
+    return ChecklistItem(text=text, anchor=anchor)
 
 
 def _matches_anchor(text: str, anchor: str) -> bool:
@@ -289,42 +337,67 @@ def _matches_anchor(text: str, anchor: str) -> bool:
     return normalized.startswith(anchor) and not normalized[len(anchor)].isalnum()
 
 
-def _parse_section_task_items(section_lines: list[tuple[str, bool]]) -> list[_ParsedTaskItem]:
-    """Parse top-level markdown checkboxes and their indented sub-lines within one section."""
+def _unchecked_sub_task_text(stripped: str) -> str | None:
+    sub_task = _SUB_TASK_ITEM.match(stripped)
+    if sub_task and sub_task.group(1) == " ":
+        return (sub_task.group(2) or "").strip()
+    return None
+
+
+def _parse_section_checklist_items(section_lines: list[tuple[str, bool]]) -> tuple[list[_ParsedTaskItem], list[str]]:
+    """Parse top-level markdown checkboxes, their continuations/sub-lines, and nested unchecked tasks."""
     items: list[_ParsedTaskItem] = []
+    extra_unchecked: list[str] = []
     current_indent: int | None = None
     current_checked = False
     current_text = ""
     current_sub: list[str] = []
+    accepting_continuation = False
+    plain_bullet_indent: int | None = None
 
     def flush() -> None:
-        nonlocal current_indent, current_sub
+        nonlocal current_indent, current_sub, accepting_continuation
         if current_indent is not None:
             items.append(_ParsedTaskItem(current_checked, current_text, tuple(current_sub)))
             current_indent = None
             current_sub = []
+            accepting_continuation = False
 
     for line, in_fence in section_lines:
         if in_fence:
+            accepting_continuation = False
             continue
         stripped = line.strip()
         if not stripped:
+            accepting_continuation = False
             continue
         expanded = line.expandtabs(4)
         indent = len(expanded) - len(expanded.lstrip(" "))
+        if plain_bullet_indent is not None and indent >= plain_bullet_indent + 2:
+            if (unchecked_text := _unchecked_sub_task_text(stripped)) is not None:
+                extra_unchecked.append(unchecked_text)
+            continue
         match = _TASK_ITEM.match(line)
         if match and (current_indent is None or indent < current_indent + 2):
             flush()
+            plain_bullet_indent = None
             current_indent = indent
             current_checked = match.group(2).lower() == "x"
             current_text = (match.group(3) or "").strip()
+            accepting_continuation = True
         elif current_indent is not None and indent >= current_indent + 2:
-            current_sub.append(stripped)
+            if accepting_continuation and not _NESTED_LIST_OR_QUOTE.match(stripped):
+                current_text = f"{current_text} {stripped}".strip()
+            else:
+                accepting_continuation = False
+                current_sub.append(stripped)
         else:
             flush()
+            bullet_match = _PLAIN_BULLET.match(line)
+            plain_bullet_indent = len(bullet_match.group(1)) if bullet_match else None
 
     flush()
-    return items
+    return items, extra_unchecked
 
 
 def _collect_section_lines(text: str) -> dict[str, list[tuple[str, bool]]]:
@@ -345,38 +418,16 @@ def _collect_section_lines(text: str) -> dict[str, list[tuple[str, bool]]]:
     return sections
 
 
-def _has_filled_value(item: _ParsedTaskItem, anchor: str, template_text: frozenset[str]) -> bool:
-    """Return True when a placeholder item carries non-placeholder inline text or indented sub-lines."""
-    punctuation_filler = ".… \t:-–—;/"
-    if not _TRAILING_PLACEHOLDER.search(item.text):
-        remainder = _normalize_text(item.text)[len(anchor) :]
-        if remainder.strip(punctuation_filler):
-            return True
-    for sub_line in item.sub_lines:
-        if sub_line in template_text:
-            continue
-        sub_task = _SUB_TASK_ITEM.match(sub_line)
-        if sub_task:
-            if sub_task.group(1) == " ":
-                continue
-            cleaned = (sub_task.group(2) or "").strip(punctuation_filler)
-        else:
-            cleaned = _SUB_BULLET_PREFIX.sub("", sub_line).strip(punctuation_filler)
-        if cleaned:
-            return True
-    return False
-
-
-def _unchecked_items(parsed_items: list[_ParsedTaskItem]) -> list[str]:
-    """Collect unchecked top-level checkboxes and unchecked indented sub-checkboxes."""
+def _unchecked_items(parsed_items: list[_ParsedTaskItem], extra_unchecked: list[str]) -> list[str]:
+    """Collect unchecked top-level checkboxes and unchecked nested sub-checkboxes."""
     unchecked: list[str] = []
     for item in parsed_items:
         if not item.checked:
             unchecked.append(item.text)
         for sub_line in item.sub_lines:
-            sub_task = _SUB_TASK_ITEM.match(sub_line)
-            if sub_task and sub_task.group(1) == " ":
-                unchecked.append((sub_task.group(2) or "").strip())
+            if (unchecked_text := _unchecked_sub_task_text(sub_line)) is not None:
+                unchecked.append(unchecked_text)
+    unchecked.extend(extra_unchecked)
     return unchecked
 
 
@@ -384,24 +435,16 @@ def _check_section_checklist(
     section: str,
     required_items: tuple[ChecklistItem, ...],
     parsed_items: list[_ParsedTaskItem],
-    template_text: frozenset[str],
+    extra_unchecked: list[str],
     *,
     is_draft: bool,
 ) -> list[str]:
     """Validate one checklist section and return any human-readable failure messages."""
-    missing: list[str] = []
-    unfilled: list[str] = []
-    for required in required_items:
-        matches = [item for item in parsed_items if _matches_anchor(item.text, required.anchor)]
-        if not matches:
-            missing.append(required.text)
-            continue
-        if (
-            not is_draft
-            and required.requires_value
-            and not all(_has_filled_value(match, required.anchor, template_text) for match in matches)
-        ):
-            unfilled.append(required.text)
+    missing = [
+        required.text
+        for required in required_items
+        if not any(_matches_anchor(item.text, required.anchor) for item in parsed_items)
+    ]
 
     problems: list[str] = []
     if missing:
@@ -409,15 +452,10 @@ def _check_section_checklist(
             f"Missing template checklist items in '### {section}': " + "; ".join(repr(item) for item in missing)
         )
     if not is_draft:
-        unchecked = _unchecked_items(parsed_items)
+        unchecked = _unchecked_items(parsed_items, extra_unchecked)
         if unchecked:
             problems.append(
                 f"Unchecked checklist items in '### {section}': " + "; ".join(repr(item) for item in unchecked)
-            )
-        if unfilled:
-            problems.append(
-                f"Unfilled checklist placeholders in '### {section}' "
-                "(replace '...' inline or add an indented sub-bullet): " + "; ".join(repr(item) for item in unfilled)
             )
     return problems
 

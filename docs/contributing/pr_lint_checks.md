@@ -47,11 +47,9 @@ A description fails when it lacks any section heading of the template, spelled a
 when the overview still holds only the template's placeholder, or when any template checklist item is dropped
 or rewritten. Every template section and checklist item stays in the description; write `N/A` where a
 non-checklist section does not apply, and append notes after a checklist item or as indented sub-bullets.
-Draft pull requests may leave checklist boxes unchecked and `: ...` placeholders unfilled until ready for
-review; once ready, every checkbox in the template's checklist sections (including any indented
-sub-checkboxes) must be checked (`[x]`) and every `: ...` placeholder (such as the similar-PR query link and
-AI-assistance statement) must be filled in. Truthfulness and accuracy of those declarations remain enforced
-in review.
+Draft pull requests may leave checklist boxes unchecked until ready for review; once ready, every checkbox in
+the template's checklist sections (including any nested sub-checkboxes) must be checked (`[x]`). Truthfulness
+and accuracy of checklist declarations remain enforced in review.
 
 ## Running Locally
 

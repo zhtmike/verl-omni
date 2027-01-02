@@ -53,8 +53,8 @@ The test workflows start only after a maintainer applies a CI label such as
 The `check_pr_format` workflow checks the PR title and description automatically
 on every open pull request on open, push, reopen, edit, or draft-state change.
 Keep every section and checklist item of the PR template (write `N/A` where a
-non-checklist section does not apply), and check every box and fill in every
-`...` placeholder before marking the PR ready for review.
+non-checklist section does not apply), and check every box before marking the
+PR ready for review.
 
 ## Testing
 

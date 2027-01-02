@@ -42,19 +42,14 @@ def _filled_checklist(
     section: str,
     *,
     checked: bool = True,
-    fill_values: bool = True,
     drop_indices: tuple[int, ...] = (),
 ) -> str:
     mark = "x" if checked else " "
-    lines: list[str] = []
-    for idx, item in enumerate(template.checklist_items[section]):
-        if idx in drop_indices:
-            continue
-        text = item.text
-        if fill_values and item.requires_value:
-            text = text.removesuffix("...") + "https://github.com/verl-project/verl-omni/pulls?q=is%3Apr+example"
-        lines.append(f"- [{mark}] {text}")
-    return "\n".join(lines)
+    return "\n".join(
+        f"- [{mark}] {item.text}"
+        for idx, item in enumerate(template.checklist_items[section])
+        if idx not in drop_indices
+    )
 
 
 def _body(
@@ -63,7 +58,6 @@ def _body(
     drop: tuple[str, ...] = (),
     *,
     checked: bool = True,
-    fill_values: bool = True,
     section_overrides: dict[str, str] | None = None,
 ) -> str:
     """Build a valid PR body with filled checklists and ``N/A`` in non-checklist sections."""
@@ -77,7 +71,7 @@ def _body(
         elif index == 0:
             content = overview
         elif title in template.checklist_items:
-            content = _filled_checklist(template, title, checked=checked, fill_values=fill_values)
+            content = _filled_checklist(template, title, checked=checked)
         else:
             content = "N/A"
         sections.append(f"### {title}\n\n{content}")
@@ -90,9 +84,8 @@ def test_template_loads_its_parts() -> None:
     assert "Test" in template.section_titles
     assert any(line.startswith("> Add **concise** overview") for line in template.text)
     assert list(template.checklist_items) == ["Checklist"]
-    assert len(template.checklist_items["Checklist"]) == 5
-    value_items = [item for item in template.checklist_items["Checklist"] if item.requires_value]
-    assert len(value_items) == 2
+    assert len(template.checklist_items["Checklist"]) == 6
+    assert not any("<!--" in line or "-->" in line for line in template.text)
 
 
 def test_empty_body_fails() -> None:
@@ -161,18 +154,15 @@ def test_subsection_inside_the_overview_passes() -> None:
 
 
 @pytest.mark.parametrize("is_draft", [False, True])
-@pytest.mark.parametrize("drop_idx", [0, 1, 2, 3, 4])
+@pytest.mark.parametrize("drop_idx", [0, 1, 2, 3, 4, 5])
 def test_dropped_checklist_item_fails_for_ready_and_draft(drop_idx: int, is_draft: bool) -> None:
     template = _template()
     dropped = template.checklist_items["Checklist"][drop_idx].text
     body = _body(
         template,
         checked=not is_draft,
-        fill_values=not is_draft,
         section_overrides={
-            "Checklist": _filled_checklist(
-                template, "Checklist", checked=not is_draft, fill_values=not is_draft, drop_indices=(drop_idx,)
-            )
+            "Checklist": _filled_checklist(template, "Checklist", checked=not is_draft, drop_indices=(drop_idx,))
         },
     )
     with pytest.raises(PRDescriptionError, match="Missing template checklist items") as exc_info:
@@ -198,11 +188,10 @@ def test_rewritten_checklist_items_fail(is_draft: bool) -> None:
 
 def test_unchecked_items_fail_on_ready_but_pass_on_draft() -> None:
     template = _template()
-    body = _body(template, checked=False, fill_values=False)
+    body = _body(template, checked=False)
     check_pr_description(body, template, is_draft=True)
-    with pytest.raises(PRDescriptionError, match="Unchecked checklist items") as exc_info:
+    with pytest.raises(PRDescriptionError, match="Unchecked checklist items"):
         check_pr_description(body, template, is_draft=False)
-    assert "Unfilled checklist placeholders" in str(exc_info.value)
 
 
 def test_extra_unchecked_checkbox_in_checklist_section_fails_on_ready_only() -> None:
@@ -214,26 +203,13 @@ def test_extra_unchecked_checkbox_in_checklist_section_fails_on_ready_only() -> 
         check_pr_description(body, template, is_draft=False)
 
 
-def test_unchecked_sub_checkbox_in_checklist_fails_and_does_not_fill_placeholder() -> None:
+def test_unchecked_sub_checkbox_in_checklist_fails_on_ready_only() -> None:
     template = _template()
     checklist = _filled_checklist(template, "Checklist") + "\n  - [ ] ruff still failing"
     body = _body(template, section_overrides={"Checklist": checklist})
     check_pr_description(body, template, is_draft=True)
     with pytest.raises(PRDescriptionError, match="ruff still failing"):
         check_pr_description(body, template, is_draft=False)
-
-    ai_lines = []
-    for idx, item in enumerate(template.checklist_items["Checklist"]):
-        if idx == 3:
-            ai_lines.append(f"- [x] {item.text.removesuffix('...')}\n  - [ ] TODO fill in AI tool")
-        elif item.requires_value:
-            ai_lines.append(f"- [x] {item.text.removesuffix('...')}https://github.com/verl-project/verl-omni/pulls")
-        else:
-            ai_lines.append(f"- [x] {item.text}")
-    ai_body = _body(template, section_overrides={"Checklist": "\n".join(ai_lines)})
-    with pytest.raises(PRDescriptionError, match="Unchecked checklist items") as exc_info:
-        check_pr_description(ai_body, template, is_draft=False)
-    assert "Unfilled checklist placeholders" in str(exc_info.value)
 
 
 def test_unchecked_checkbox_outside_checklist_sections_is_allowed() -> None:
@@ -253,48 +229,18 @@ def test_higher_level_heading_terminates_checklist_and_overview_sections() -> No
         check_pr_description(overview_then_h2, template, is_draft=False)
 
 
-@pytest.mark.parametrize("item_idx", [0, 3])
-@pytest.mark.parametrize(
-    "suffix",
-    [
-        ": ...",
-        ":",
-        ".",
-        ":\n  - ...",
-        (
-            ": ...\n  - See the [AI collaboration]"
-            "(https://github.com/verl-project/verl-omni/blob/main/docs/community/ai-collaboration.md) guide."
-        ),
-    ],
-)
-def test_unfilled_placeholder_fails_on_ready_and_passes_on_draft(item_idx: int, suffix: str) -> None:
-    template = _template()
-    checklist_lines = []
-    for idx, item in enumerate(template.checklist_items["Checklist"]):
-        if idx == item_idx:
-            stem = item.text.removesuffix(": ...")
-            checklist_lines.append(f"- [x] {stem}{suffix}")
-        elif item.requires_value:
-            checklist_lines.append(f"- [x] {item.text.removesuffix('...')}None.")
-        else:
-            checklist_lines.append(f"- [x] {item.text}")
-    body = _body(template, section_overrides={"Checklist": "\n".join(checklist_lines)})
-    check_pr_description(body, template, is_draft=True)
-    with pytest.raises(PRDescriptionError, match="Unfilled checklist placeholders"):
-        check_pr_description(body, template, is_draft=False)
-
-
 def test_checklist_accepts_link_stripped_notes_uppercase_x_and_sub_bullets() -> None:
     template = _template()
     checklist = "\n".join(
         [
-            "- [X] Search for similar PRs. Paste at least one query link here: ...",
+            "- [x] Read the Contribute Guide.",
+            "- [X] Searched for duplicate open PRs.",
             "  - https://github.com/verl-project/verl-omni/pulls?q=is%3Apr+is%3Aopen+template",
-            "- [x] Apply pre-commit checks: all hooks passed.",
-            "- [x] Confirm a human submitter reviewed every changed line and takes responsibility for this PR.",
-            "- [x] State whether AI assistance was used, which tool, and what it did.",
+            "- [x] Pre-commit checks passed (all hooks green).",
+            "- [x] Human submitter reviewed every changed line and owns this PR.",
+            "- [x] Disclosed AI assistance in this PR, if used.",
             "  - Antigravity helped write the checker and unit tests.",
-            "- [X] Disclose AI-assisted comments, replies, and reviews clearly; human-written posts stay unmarked.",
+            "- [X] AI-assisted comments, replies, and reviews will be disclosed.",
         ]
     )
     body = _body(template, section_overrides={"Checklist": checklist})
@@ -313,18 +259,70 @@ def test_fenced_code_blocks_do_not_satisfy_sections_or_checklists() -> None:
         check_pr_description(fenced_section, template)
 
 
-@pytest.mark.parametrize(
-    ("duplicate_line", "expected_error"),
-    [
-        ("- [x] Search for similar PRs. Paste at least one query link here: ...", "Unfilled checklist placeholders"),
-        ("- [ ] Apply pre-commit checks.", "Unchecked checklist items"),
-    ],
-)
-def test_duplicate_item_cannot_hide_unchecked_or_unfilled_copy(duplicate_line: str, expected_error: str) -> None:
+def test_wrapped_checklist_item_matches_anchor_while_keeping_nested_bullets_separate() -> None:
     template = _template()
-    checklist = _filled_checklist(template, "Checklist") + f"\n{duplicate_line}"
+    checklist = "\n".join(
+        [
+            "- [x] Read the [Contribute Guide](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md).",
+            "- [x] Searched for duplicate\n  open PRs.",
+            "- [x] [Pre-commit checks](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md) passed.",
+            "- [x] Human submitter reviewed every\n  changed line and owns this PR.\n  - Reviewed locally.",
+            "- [x] Disclosed AI assistance in this PR,\n  if used.",
+            "- [x] AI-assisted comments, replies,\n  and reviews will be disclosed.",
+        ]
+    )
     body = _body(template, section_overrides={"Checklist": checklist})
-    with pytest.raises(PRDescriptionError, match=expected_error):
+    check_pr_description(body, template, is_draft=False)
+
+    unchecked_nested = checklist.replace("  - Reviewed locally.", "  - [ ] Still reviewing.")
+    with pytest.raises(PRDescriptionError, match="Still reviewing"):
+        check_pr_description(
+            _body(template, section_overrides={"Checklist": unchecked_nested}), template, is_draft=False
+        )
+
+
+@pytest.mark.parametrize("indent", ["  ", "    "])
+def test_unchecked_task_nested_under_ordinary_bullet_fails_on_ready_only(indent: str) -> None:
+    template = _template()
+    checklist = _filled_checklist(template, "Checklist") + f"\n- Follow-up work\n{indent}- [ ] Finish smoke test"
+    body = _body(template, section_overrides={"Checklist": checklist})
+    check_pr_description(body, template, is_draft=True)
+    with pytest.raises(PRDescriptionError, match="Finish smoke test"):
+        check_pr_description(body, template, is_draft=False)
+
+
+def test_html_comments_are_ignored_while_preserving_inline_and_fenced_code() -> None:
+    template = _template()
+    hidden_reminder = _filled_checklist(template, "Checklist") + "\n<!--\n- [ ] Old reminder\n-->"
+    check_pr_description(_body(template, section_overrides={"Checklist": hidden_reminder}), template, is_draft=False)
+
+    commented_checklist = "<!--\n" + _filled_checklist(template, "Checklist") + "\n-->"
+    with pytest.raises(PRDescriptionError, match="Missing template checklist items in '### Checklist'"):
+        check_pr_description(_body(template, section_overrides={"Checklist": commented_checklist}), template)
+
+    with pytest.raises(PRDescriptionError, match="placeholder"):
+        check_pr_description(_body(template, overview="<!-- TODO -->"), template, is_draft=False)
+
+    inline_code_checklist = _filled_checklist(template, "Checklist").replace(
+        "Disclosed AI assistance in this PR, if used.",
+        r"Disclosed AI assistance in this PR, if used (handled \` and `<!--` markup).",
+    )
+    check_pr_description(
+        _body(template, section_overrides={"Checklist": inline_code_checklist}), template, is_draft=False
+    )
+
+    fenced_comment_start = _body(
+        template,
+        section_overrides={"Test": "```html\n<!-- unclosed inside fence\n```"},
+    )
+    check_pr_description(fenced_comment_start, template, is_draft=False)
+
+
+def test_duplicate_item_cannot_hide_unchecked_copy() -> None:
+    template = _template()
+    checklist = _filled_checklist(template, "Checklist") + "\n- [ ] Pre-commit checks passed."
+    body = _body(template, section_overrides={"Checklist": checklist})
+    with pytest.raises(PRDescriptionError, match="Unchecked checklist items"):
         check_pr_description(body, template, is_draft=False)
 
 

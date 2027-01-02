@@ -1,10 +1,10 @@
 ### What does this PR do?
 
-> Add **concise** overview of what this PR aims to achieve or accomplish. Reference related GitHub issues and PRs that help with the review.
+> Add **concise** overview of what this PR aims to achieve or accomplish. Reference related GitHub issues and PRs that help with the review. For AI-assisted PRs, also state why this is not a duplicate (with the search query link or `gh pr list` command) and which AI tool assisted and what it did.
 
 > PR title format (checked automatically by CI): `[{modules}] {type}: {description}` (prepend `[BREAKING]` for breaking API/config/CLI changes, or `[N/N]` for stacked PRs; e.g. `[BREAKING][diffusion, fsdp] feat: new rollout scheduler`). Allowed `{modules}`: `fsdp`, `vllm_omni`, `rollout`, `trainer`, `ci`, `training_utils`, `recipe`, `ray`, `worker`, `single_controller`, `misc`, `perf`, `model`, `algo`, `env`, `tool`, `ckpt`, `doc`, `data`, `cfg`, `reward`, `diffusion`, `omni`, `tests`, `docker`. Allowed `{type}`: `feat`, `fix`, `refactor`, `chore`, `test`.
 
-> Keep every `###` section and every checklist item of this template in the description: the PR format check rejects a description that drops one, and once the PR is ready for review it rejects unchecked boxes and unfilled `...` placeholders. Write `N/A` where a non-checklist section does not apply, and append notes after a checklist item or as indented sub-bullets.
+> Keep every `###` section and every checklist item of this template in the description: the PR format check rejects a description that drops one, and once the PR is ready for review it rejects any unchecked checkbox. Write `N/A` where a non-checklist section does not apply, and append optional notes after a checklist item or as indented sub-bullets.
 
 ### Test
 
@@ -34,13 +34,15 @@
 
 ### Checklist
 
-> [!IMPORTANT]
-> Read the [Contribute Guide](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md). Keep every item below and check every box before marking this PR ready for review (append notes inline or as indented sub-bullets; do not delete or rewrite items).
+<!-- Keep every checkbox line below (do not delete or rewrite items; append optional notes inline or as indented sub-bullets). Check every box before marking this PR ready for review.
+- Duplicate PRs: for AI-assisted PRs, include the search query link or `gh pr list` command in the overview (or as an indented sub-bullet here).
+- Pre-commit checks: run `pre-commit install && pre-commit run --all-files --show-diff-on-failure --color=always`, or note any skipped hook under `### Test`.
+- AI assistance: if AI assisted, state the tool and what it did in the PR description (pure human PRs need no extra note).
+- AI comments: see docs/community/ai-collaboration.md; human-written posts stay unmarked. -->
 
-- [ ] Search for similar PRs. Paste at least one query link here: ...
-- [ ] Apply [pre-commit checks](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#code-linting-and-formatting).
-  - Run `pre-commit install && pre-commit run --all-files --show-diff-on-failure --color=always`, or note any skipped hook under `### Test`.
-- [ ] Confirm a human submitter reviewed every changed line and takes responsibility for this PR.
-- [ ] State whether AI assistance was used, which tool, and what it did: ...
-- [ ] Disclose AI-assisted comments, replies, and reviews clearly; human-written posts stay unmarked.
-  - See the [AI collaboration](https://github.com/verl-project/verl-omni/blob/main/docs/community/ai-collaboration.md) guide.
+- [ ] Read the [Contribute Guide](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md).
+- [ ] Searched for duplicate open PRs.
+- [ ] [Pre-commit checks](https://github.com/verl-project/verl-omni/blob/main/CONTRIBUTING.md#code-linting-and-formatting) passed.
+- [ ] Human submitter reviewed every changed line and owns this PR.
+- [ ] Disclosed AI assistance in this PR, if used.
+- [ ] [AI-assisted comments, replies, and reviews](https://github.com/verl-project/verl-omni/blob/main/docs/community/ai-collaboration.md) will be disclosed.
