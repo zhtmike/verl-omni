@@ -36,9 +36,10 @@ own test (``--task fl2va`` and ``--task ref2va``) so a failure names the broken
 task; its T2VA test uses ``run_minimax_h3_imagebind_smoke.sh`` instead.
 
 Env overrides:
-    MODEL_PATH  Tiny H3 checkpoint (default ``~/models/tiny-random/minimax-h3``)
-    DATA_DIR    Dummy task parquet root (default ``~/data/dummy_h3_flowgrpo``)
-    ACTOR_SP    Actor Ulysses sequence-parallel size (default ``1``)
+    MODEL_PATH             Tiny H3 checkpoint (default ``~/models/tiny-random/minimax-h3``)
+    DATA_DIR               Dummy task parquet root (default ``~/data/dummy_h3_flowgrpo``)
+    ACTOR_SP               Actor Ulysses sequence-parallel size (default ``1``)
+    RAY_MASTER_PORT_RANGE  Optional ``<lo>,<hi>`` port range forwarded to ``trainer.ray_master_port_range``
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ import os
 import subprocess
 import sys
 import sysconfig
+from collections.abc import Sequence
 from pathlib import Path
 
 # Allow execution from the repository root without PYTHONPATH tweaks.
@@ -147,6 +149,8 @@ def _hydra_overrides(
     width: int,
     num_frames: int,
     num_inference_steps: int,
+    ray_master_port_range: str | None = None,
+    extra_overrides: Sequence[str] = (),
 ) -> list[str]:
     """Build a minimal task-specific MiniMax H3 FlowGRPO Hydra invocation."""
     _validate_actor_sp(num_gpus, actor_sp)
@@ -286,6 +290,11 @@ def _hydra_overrides(
         )
     elif task == "ref2va":
         overrides.append("actor_rollout_ref.rollout.pipeline.reference_image_short_edge=256")
+    has_port_override = any(arg.lstrip("+").startswith("trainer.ray_master_port_range=") for arg in extra_overrides)
+    normalized_port_range = (ray_master_port_range or "").strip()
+    if normalized_port_range and not has_port_override:
+        overrides.append(f"trainer.ray_master_port_range=[{normalized_port_range}]")
+    overrides.extend(extra_overrides)
     return overrides
 
 
@@ -306,6 +315,8 @@ def run_smoke(
     num_frames: int,
     num_inference_steps: int,
     force_rebuild: bool,
+    ray_master_port_range: str | None = None,
+    extra_overrides: Sequence[str] = (),
 ) -> int:
     """Run one task-specific MiniMax H3 FlowGRPO training step."""
     if task not in {"t2va", "fl2va", "ref2va"}:
@@ -376,6 +387,8 @@ def run_smoke(
         width=width,
         num_frames=num_frames,
         num_inference_steps=num_inference_steps,
+        ray_master_port_range=ray_master_port_range,
+        extra_overrides=extra_overrides,
     )
     cmd = [sys.executable, "-m", "verl_omni.trainer.main_diffusion_v1", *overrides]
     child_env = _tiny_patch_environment(tiny_model_dir, task)
@@ -388,7 +401,7 @@ def run_smoke(
     return subprocess.call(cmd, cwd=str(_REPO_ROOT), env=child_env)
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run tiny MiniMax-H3 T2VA, FL2VA, and Ref2VA FlowGRPO GPU smoke coverage."
     )
@@ -421,7 +434,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--num-frames", type=int, default=97)
     parser.add_argument("--num-inference-steps", type=int, default=4)
     parser.add_argument("--force-rebuild", action="store_true")
-    return parser.parse_args()
+    parser.add_argument("--ray-master-port-range", default=os.environ.get("RAY_MASTER_PORT_RANGE"))
+    parser.add_argument(
+        "extra_overrides",
+        nargs="*",
+        help="Additional Hydra overrides appended to the trainer invocation.",
+    )
+    return parser.parse_args(argv)
 
 
 def main() -> None:
@@ -446,6 +465,8 @@ def main() -> None:
             num_frames=args.num_frames,
             num_inference_steps=args.num_inference_steps,
             force_rebuild=args.force_rebuild and index == 1,
+            ray_master_port_range=args.ray_master_port_range,
+            extra_overrides=tuple(args.extra_overrides),
         )
         if rc != 0:
             sys.exit(rc)

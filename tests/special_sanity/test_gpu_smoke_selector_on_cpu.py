@@ -166,6 +166,28 @@ def test_omni_e2e_runner_forwards_trainer_args_to_every_run_test():
         assert any('"${omni_trainer_args[@]}"' in line for line in commands), block.splitlines()[0]
 
 
+def test_diffusion_e2e_runner_forwards_trainer_args_to_every_trainer_run_test():
+    # Every diffusion trainer run_test must forward diffusion_trainer_args so
+    # trainer.ray_master_port_range reaches RayWorkerGroup under parallel smoke.
+    script_text = (Path(__file__).parents[1] / "gpu_smoke/run_gpu_smoke_diffusion_e2e.sh").read_text()
+    blocks = script_text.split("run_test ")[1:]
+    assert blocks, "no run_test blocks found in the diffusion e2e runner"
+    checked_trainer_tests = 0
+    for block in blocks:
+        commands = [line for line in block.splitlines() if not line.lstrip().startswith("#")]
+        if any("pytest " in line for line in commands):
+            continue
+        checked_trainer_tests += 1
+        if any('"${diffusion_trainer_args[@]}"' in line for line in commands):
+            continue
+        helper_names = [token for line in commands[1:] for token in line.strip().split() if f"{token}()" in script_text]
+        assert helper_names, block.splitlines()[0]
+        for helper in helper_names:
+            body = script_text.split(f"{helper}()", maxsplit=1)[1].split("\n}\n", maxsplit=1)[0]
+            assert '"${diffusion_trainer_args[@]}"' in body, (block.splitlines()[0], helper)
+    assert checked_trainer_tests >= 10
+
+
 def test_fsdp_engine_impls_select_their_e2e_smoke_groups():
     selector = _load_selector()
     assert selector.select_group_names(["verl_omni/workers/engine/fsdp/diffusers_impl.py"]) == [

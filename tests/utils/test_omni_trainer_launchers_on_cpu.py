@@ -154,7 +154,11 @@ def test_capture_keeps_training_after_a_config_dump(monkeypatch, tmp_path):
         ),
         pytest.param(
             _E2E / "run_diffusion_teacher_smoke.sh",
-            (),
+            (
+                "trainer.ray_master_port_range=[21000,22000]",
+                "actor_rollout_ref.model.attn_backend=native",
+                "actor_rollout_ref.rollout.rollout_attn_backend=TORCH_SDPA",
+            ),
             {"SMOKE": "async", "NUM_GPUS": "4"},
             ("trainer.v1.trainer_mode", "separate_async"),
             id="teacher-async",
@@ -221,3 +225,5 @@ def test_trainer_launcher_composes(script, args, settings, expected, launcher_in
         if expected is not None and call.cli.cfg is None:
             key, value = expected
             assert OmegaConf.select(config, key) == value
+        if "trainer.ray_master_port_range=[21000,22000]" in args and call.cli.cfg is None:
+            assert list(config.trainer.ray_master_port_range) == [21000, 22000]

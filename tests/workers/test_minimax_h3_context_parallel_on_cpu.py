@@ -16,7 +16,7 @@
 import pytest
 import torch
 
-from tests.special_e2e.run_flowgrpo_minimax_h3_tiny import _hydra_overrides, _validate_actor_sp
+from tests.special_e2e.run_flowgrpo_minimax_h3_tiny import _hydra_overrides, _parse_args, _validate_actor_sp
 from tests.trainer.launcher_utils import Invocation, compose_launcher
 from verl_omni.pipelines.minimax_h3_diffusion_nft.common import (
     TEXT_TAG,
@@ -185,3 +185,52 @@ def test_minimax_h3_smoke_config_enables_sp_for_each_task(task, train_batch_size
 def test_minimax_h3_smoke_config_rejects_invalid_sp_partition() -> None:
     with pytest.raises(ValueError, match="must be divisible"):
         _validate_actor_sp(num_gpus=4, actor_sp=3)
+
+
+def test_minimax_h3_smoke_forwards_ray_master_port_range_and_extra_overrides(monkeypatch) -> None:
+    base_kwargs = dict(
+        tiny_model_dir="/tmp/model",
+        train_parquet="/tmp/train.parquet",
+        val_parquet="/tmp/val.parquet",
+        reward_stub_path="/tmp/reward.py",
+        output_dir="/tmp/output",
+        task="fl2va",
+        num_gpus=4,
+        actor_sp=2,
+        rollout_tp=2,
+        text_encoder_tp=1,
+        total_training_steps=1,
+        ray_num_cpus=4,
+        height=160,
+        width=288,
+        num_frames=97,
+        num_inference_steps=4,
+    )
+
+    monkeypatch.setenv("RAY_MASTER_PORT_RANGE", "20000,21000")
+    args = _parse_args(
+        [
+            "--task",
+            "fl2va",
+            "trainer.ray_master_port_range=[21000,22000]",
+            "actor_rollout_ref.model.attn_backend=native",
+            "actor_rollout_ref.rollout.rollout_attn_backend=TORCH_SDPA",
+        ]
+    )
+    overrides = _hydra_overrides(
+        **base_kwargs,
+        ray_master_port_range=args.ray_master_port_range,
+        extra_overrides=args.extra_overrides,
+    )
+    assert sum(item.startswith("trainer.ray_master_port_range=") for item in overrides) == 1
+    config = compose_launcher(Invocation(["-m", "verl_omni.trainer.main_diffusion_v1", *overrides]))
+    assert list(config.trainer.ray_master_port_range) == [21000, 22000]
+
+    env_only_args = _parse_args(["--task", "ref2va"])
+    env_overrides = _hydra_overrides(
+        **{**base_kwargs, "task": "ref2va"},
+        ray_master_port_range=env_only_args.ray_master_port_range,
+        extra_overrides=env_only_args.extra_overrides,
+    )
+    env_config = compose_launcher(Invocation(["-m", "verl_omni.trainer.main_diffusion_v1", *env_overrides]))
+    assert list(env_config.trainer.ray_master_port_range) == [20000, 21000]
