@@ -291,6 +291,40 @@ def test_unchecked_task_nested_under_ordinary_bullet_fails_on_ready_only(indent:
         check_pr_description(body, template, is_draft=False)
 
 
+@pytest.mark.parametrize("prefix", ["1. Additional notes.", "1. [x] Note task"])
+def test_two_space_sibling_checklist_after_numbered_item_passes_and_deeper_child_fails(prefix: str) -> None:
+    template = _template()
+    indented_checklist = "\n".join(f"  {line}" for line in _filled_checklist(template, "Checklist").splitlines())
+    sibling_body = _body(template, section_overrides={"Checklist": f"{prefix}\n\n{indented_checklist}"})
+    check_pr_description(sibling_body, template, is_draft=False)
+
+    nested_unchecked = _filled_checklist(template, "Checklist") + f"\n{prefix}\n   - [ ] Finish smoke test"
+    nested_body = _body(template, section_overrides={"Checklist": nested_unchecked})
+    check_pr_description(nested_body, template, is_draft=True)
+    with pytest.raises(PRDescriptionError, match="Finish smoke test"):
+        check_pr_description(nested_body, template, is_draft=False)
+
+
+@pytest.mark.parametrize("blank_bullet", ["-    ", "1.   <!-- note -->"])
+def test_blank_bullet_with_trailing_spaces_catches_nested_unchecked_task(blank_bullet: str) -> None:
+    template = _template()
+    checklist = _filled_checklist(template, "Checklist") + f"\n{blank_bullet}\n    - [ ] Finish smoke test"
+    body = _body(template, section_overrides={"Checklist": checklist})
+    check_pr_description(body, template, is_draft=True)
+    with pytest.raises(PRDescriptionError, match="Finish smoke test"):
+        check_pr_description(body, template, is_draft=False)
+
+
+@pytest.mark.parametrize("task_line", ["1. [ ] Finish smoke test.", "  1) [ ] Finish smoke test."])
+def test_numbered_unchecked_tasks_fail_on_ready_only(task_line: str) -> None:
+    template = _template()
+    checklist = _filled_checklist(template, "Checklist") + f"\n{task_line}"
+    body = _body(template, section_overrides={"Checklist": checklist})
+    check_pr_description(body, template, is_draft=True)
+    with pytest.raises(PRDescriptionError, match="Finish smoke test"):
+        check_pr_description(body, template, is_draft=False)
+
+
 def test_html_comments_are_ignored_while_preserving_inline_and_fenced_code() -> None:
     template = _template()
     hidden_reminder = _filled_checklist(template, "Checklist") + "\n<!--\n- [ ] Old reminder\n-->"

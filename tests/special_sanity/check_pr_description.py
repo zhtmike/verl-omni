@@ -44,9 +44,9 @@ OVERVIEW_TITLE = OVERVIEW_HEADING.removeprefix("### ")
 _SECTION_TITLE = re.compile(r"^ {0,3}###\s+(.+?)\s*#*\s*$")
 _HIGHER_HEADING = re.compile(r"^ {0,3}#{1,2}(?:\s|$)")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-_TASK_ITEM = re.compile(r"^( {0,3})[-*+]\s+\[([ xX])\](?:\s+(.*))?$")
-_SUB_TASK_ITEM = re.compile(r"^[-*+]\s+\[([ xX])\](?:\s+(.*))?$")
-_PLAIN_BULLET = re.compile(r"^( {0,3})(?:[-*+]|\d+[.)])(?:\s+|$)")
+_TASK_ITEM = re.compile(r"^( {0,3})(?:[-*+]|\d+[.)])[ \t]+\[([ xX])\](?:\s+(.*))?$")
+_SUB_TASK_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+\[([ xX])\](?:\s+(.*))?$")
+_PLAIN_BULLET = re.compile(r"^( {0,3})([-*+]|\d+[.)])(?:([ \t]+)|$)")
 _NESTED_LIST_OR_QUOTE = re.compile(r"^(?:(?:[-*+]|\d+[.)])(?:\s+|$)|>)")
 _MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _WHITESPACE = re.compile(r"\s+")
@@ -344,22 +344,35 @@ def _unchecked_sub_task_text(stripped: str) -> str | None:
     return None
 
 
+def _list_marker_content_col(line: str) -> int | None:
+    """Return the CommonMark content column of a list marker, or None if not a list item."""
+    match = _PLAIN_BULLET.match(line)
+    if not match:
+        return None
+    marker_prefix = match.group(1) + match.group(2)
+    spaces = match.group(3) or ""
+    if not spaces or match.end() == len(line):
+        return len(marker_prefix) + 1
+    padding = len((marker_prefix + spaces).expandtabs(4)) - len(marker_prefix)
+    return len(marker_prefix) + (1 if padding >= 5 else padding)
+
+
 def _parse_section_checklist_items(section_lines: list[tuple[str, bool]]) -> tuple[list[_ParsedTaskItem], list[str]]:
     """Parse top-level markdown checkboxes, their continuations/sub-lines, and nested unchecked tasks."""
     items: list[_ParsedTaskItem] = []
     extra_unchecked: list[str] = []
-    current_indent: int | None = None
+    current_content_col: int | None = None
     current_checked = False
     current_text = ""
     current_sub: list[str] = []
     accepting_continuation = False
-    plain_bullet_indent: int | None = None
+    plain_bullet_content_col: int | None = None
 
     def flush() -> None:
-        nonlocal current_indent, current_sub, accepting_continuation
-        if current_indent is not None:
+        nonlocal current_content_col, current_sub, accepting_continuation
+        if current_content_col is not None:
             items.append(_ParsedTaskItem(current_checked, current_text, tuple(current_sub)))
-            current_indent = None
+            current_content_col = None
             current_sub = []
             accepting_continuation = False
 
@@ -373,19 +386,19 @@ def _parse_section_checklist_items(section_lines: list[tuple[str, bool]]) -> tup
             continue
         expanded = line.expandtabs(4)
         indent = len(expanded) - len(expanded.lstrip(" "))
-        if plain_bullet_indent is not None and indent >= plain_bullet_indent + 2:
+        if plain_bullet_content_col is not None and indent >= plain_bullet_content_col:
             if (unchecked_text := _unchecked_sub_task_text(stripped)) is not None:
                 extra_unchecked.append(unchecked_text)
             continue
         match = _TASK_ITEM.match(line)
-        if match and (current_indent is None or indent < current_indent + 2):
+        if match and (current_content_col is None or indent < current_content_col):
             flush()
-            plain_bullet_indent = None
-            current_indent = indent
+            plain_bullet_content_col = None
+            current_content_col = _list_marker_content_col(line)
             current_checked = match.group(2).lower() == "x"
             current_text = (match.group(3) or "").strip()
             accepting_continuation = True
-        elif current_indent is not None and indent >= current_indent + 2:
+        elif current_content_col is not None and indent >= current_content_col:
             if accepting_continuation and not _NESTED_LIST_OR_QUOTE.match(stripped):
                 current_text = f"{current_text} {stripped}".strip()
             else:
@@ -393,8 +406,7 @@ def _parse_section_checklist_items(section_lines: list[tuple[str, bool]]) -> tup
                 current_sub.append(stripped)
         else:
             flush()
-            bullet_match = _PLAIN_BULLET.match(line)
-            plain_bullet_indent = len(bullet_match.group(1)) if bullet_match else None
+            plain_bullet_content_col = _list_marker_content_col(line)
 
     flush()
     return items, extra_unchecked
